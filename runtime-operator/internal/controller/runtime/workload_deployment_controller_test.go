@@ -299,3 +299,61 @@ func TestReconcileScale_RollingUpdate_CurrentAvailable_DeletesPrev(t *testing.T)
 		t.Fatalf("expected previous ReplicaSet to be deleted (NotFound), got err=%v obj=%+v", getErr, got)
 	}
 }
+
+// reconcileDeploy 的幂等契约（上游 issue #5786）：WRS 名由模板 hash 决定，
+// 重复/并发的 reconcile 只会「收养」同一个对象，绝不新建第二个。
+func TestReconcileDeploy_IsIdempotent(t *testing.T) {
+	reconciler := newScaleReconciler(t)
+
+	seed := func() *runtimev1alpha1.WorkloadDeployment {
+		wd := readyDeployment("")
+		wd.Status.SetConditions(
+			condition.ReadyCondition(runtimev1alpha1.WorkloadDeploymentConditionArtifact),
+			condition.UnknownCondition(runtimev1alpha1.WorkloadDeploymentConditionSync, "Reconcile", "not synced"),
+		)
+		return wd
+	}
+
+	// 两轮各自持有**独立的** WD 副本（模拟缓存还没看到上一轮写的 status）。
+	for i := 0; i < 2; i++ {
+		wd := seed()
+		err := reconciler.reconcileDeploy(context.Background(), wd)
+		if !errors.Is(err, condition.ErrSkipReconciliation()) {
+			t.Fatalf("pass %d: expected ErrSkipReconciliation, got %v", i, err)
+		}
+	}
+
+	list := &runtimev1alpha1.WorkloadReplicaSetList{}
+	if err := reconciler.List(context.Background(), list, client.InNamespace(testNamespace)); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(list.Items) != 1 {
+		names := make([]string, 0, len(list.Items))
+		for _, rs := range list.Items {
+			names = append(names, rs.Name)
+		}
+		t.Fatalf("两次 reconcile 应只产生 1 个 WRS，实际 %d 个：%v", len(list.Items), names)
+	}
+	if want := testDeploymentName + "-" + seed().Spec.Template.Hash(); list.Items[0].Name != want {
+		t.Fatalf("WRS 名应由模板 hash 决定：want %s, got %s", want, list.Items[0].Name)
+	}
+}
+
+// 同名 WRS 但 ownerRef 指向别的 UID（同名 WD 删除重建后的遗留）：
+// 不能收养，删掉并报 Unknown，等下一轮用干净对象重建。
+func TestReconcileDeploy_RejectsForeignReplicaSet(t *testing.T) {
+	stale := baseReplicaSet(testDeploymentName + "-" + readyDeployment("").Spec.Template.Hash())
+	stale.UID = "some-other-owner"
+	reconciler := newScaleReconciler(t, stale)
+
+	wd := readyDeployment("")
+	wd.UID = "this-deployment-uid"
+	wd.Status.SetConditions(
+		condition.ReadyCondition(runtimev1alpha1.WorkloadDeploymentConditionArtifact),
+		condition.UnknownCondition(runtimev1alpha1.WorkloadDeploymentConditionSync, "Reconcile", "not synced"),
+	)
+	err := reconciler.reconcileDeploy(context.Background(), wd)
+	if !condition.IsStatusUnknown(err) {
+		t.Fatalf("应返回 status unknown（等下一轮重建），实际 %v", err)
+	}
+}

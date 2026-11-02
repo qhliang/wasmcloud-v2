@@ -7,6 +7,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -113,7 +114,17 @@ func (r *WorkloadDeploymentReconciler) reconcileDeploy(ctx context.Context, depl
 		replicaSetTemplate.Template.Spec.Kubernetes = deployment.Spec.Kubernetes.DeepCopy()
 	}
 
-	replicaSetName := fmt.Sprintf("%s-%s", deployment.Name, randHash())
+	// ⚠️ 名字**由模板 hash 决定**（而不是 `randHash()`）。
+	//
+	// 旧实现用随机后缀 ⇒ 同一模板被并发/重复 reconcile 时会各建一个，且永远不会
+	// `AlreadyExists`；再叠加「Create 先于 status 落库」「status patch 无乐观锁」
+	// 以及 `Owns()` 立刻重入队，一次 spec 变更可能建出两个甚至更多 WRS
+	// （上游 issue #5786；本仓 2026-11-02 线上在 apiserver 抖动期间放大到 2750 个）。
+	//
+	// 用内容 hash 命名后，重复 Create 会稳定地撞 `AlreadyExists` ⇒ 收养已有对象即可，
+	// 天然幂等。回滚到「同名 WRS 正在删除」的模板时，等它删完再建（见下面的
+	// terminating 分支），不再产生新名字。
+	replicaSetName := fmt.Sprintf("%s-%s", deployment.Name, replicaSetTemplate.Template.Hash())
 
 	// Copy the deployment's labels and stamp the managed selector label so the
 	// /scale subresource's selector actually matches this deployment's
@@ -137,14 +148,45 @@ func (r *WorkloadDeploymentReconciler) reconcileDeploy(ctx context.Context, depl
 		return err
 	}
 	if err := r.Create(ctx, newReplicaSet); err != nil {
-		return err
+		if !apierrors.IsAlreadyExists(err) {
+			return err
+		}
+		// ⚠️ **收养**：同名 WRS 已经存在（重复 reconcile / 竞态的另一轮建的）。
+		// 必须确认它确实属于**这个** deployment —— 同名 WD 被删除重建后，
+		// 旧 WRS 的 ownerRef 指向的是旧 UID（上游 draft PR #5817 修的就是这类
+		// 按名字匹配的坑）。
+		existing := &runtimev1alpha1.WorkloadReplicaSet{}
+		if err := r.Get(ctx, client.ObjectKey{Namespace: deployment.Namespace, Name: replicaSetName}, existing); err != nil {
+			return err
+		}
+		owner := metav1.GetControllerOf(existing)
+		if owner == nil || owner.UID != deployment.UID {
+			// 别人的遗留对象：删掉，下一轮用干净的再建（不能让同名对象卡住部署）。
+			if existing.DeletionTimestamp.IsZero() {
+				if err := r.Delete(ctx, existing); err != nil && !apierrors.IsNotFound(err) {
+					return err
+				}
+			}
+			return condition.ErrStatusUnknown(fmt.Errorf(
+				"replica set %s exists but is not controlled by this deployment (owner=%v)", replicaSetName, owner))
+		}
+		if !existing.DeletionTimestamp.IsZero() {
+			// 同名但正在删除（回滚到刚被替换掉的模板会走到这里）：等它删完再建，
+			// 绝不换一个新名字绕过去（那样又会开始堆积）。
+			return condition.ErrStatusUnknown(fmt.Errorf("replica set %s is terminating", replicaSetName))
+		}
 	}
 
-	if deployment.Spec.DeployPolicy != runtimev1alpha1.WorkloadDeployPolicyRecreate {
+	// ⚠️ 只有在「当前指向的确实是另一个 WRS」时才把它记为 previous：收养路径下
+	// `current` 已经等于本次的 `replicaSetName`，再记一次会让 reconcileScale
+	// 把刚收养的对象当成 previous 留到下一轮。
+	if deployment.Spec.DeployPolicy != runtimev1alpha1.WorkloadDeployPolicyRecreate &&
+		deployment.Status.CurrentReplicaSet != nil &&
+		deployment.Status.CurrentReplicaSet.Name != replicaSetName {
 		// the default policy is rolling
 		deployment.Status.PreviousReplicaSet = deployment.Status.CurrentReplicaSet
 	}
-	deployment.Status.CurrentReplicaSet = &corev1.LocalObjectReference{Name: newReplicaSet.GetName()}
+	deployment.Status.CurrentReplicaSet = &corev1.LocalObjectReference{Name: replicaSetName}
 
 	// Skip remaining reconciliation steps & update API Server because we touched a '.Status' field
 	condition.ForceStatusUpdate(ctx)
